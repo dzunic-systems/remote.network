@@ -36,6 +36,7 @@ type openaiClient struct {
 	listTools     map[string]bool     // supported_parameters names "tools" (ds4-server, OpenRouter shape)
 	listReasoning map[string]bool     // …names "reasoning"/"thinking" (OpenRouter vocabulary)
 	listRoot      map[string]string   // the listing's root path per model (vLLM: the local snapshot dir — the weights identity)
+	listOwner     map[string]string   // the listing's owned_by per model ("vllm", "llamacpp") — the rerank template rule reads it
 	listEfforts   map[string][]string // the listing's reasoning.supported_efforts, lowercased, "none" dropped (TensorFold)
 	rungWorked    map[string]string   // request shape → reasoning ladder rung to use (reasoning.go)
 	offThoughts   map[string]int      // request shape → requests in a row that thought through "off"
@@ -149,6 +150,7 @@ type oaModelsResponse struct {
 	Data []struct {
 		ID          string `json:"id"`
 		Root        string `json:"root"`          // vLLM: the local dir the weights were loaded from (snapshot paths carry the weights identity)
+		OwnedBy     string `json:"owned_by"`      // who serves the model ("vllm", "llamacpp") — the rerank template rule reads it
 		MaxModelLen int    `json:"max_model_len"` // vLLM extension: the context len the server enforces
 		// OpenRouter-shaped listings (ds4-server): context_length is the
 		// allocated --ctx; supported_parameters names "tools" when the
@@ -193,6 +195,7 @@ func (c *openaiClient) ProbeModels(ctx context.Context) ([]string, error) {
 	tools := map[string]bool{}
 	reasoning := map[string]bool{}
 	roots := make(map[string]string, len(out.Data))
+	owners := make(map[string]string, len(out.Data))
 	efforts := map[string][]string{}
 	for _, m := range out.Data {
 		ids = append(ids, m.ID)
@@ -213,6 +216,9 @@ func (c *openaiClient) ProbeModels(ctx context.Context) ([]string, error) {
 		}
 		if m.Root != "" {
 			roots[m.ID] = m.Root
+		}
+		if m.OwnedBy != "" {
+			owners[m.ID] = m.OwnedBy
 		}
 		if r := m.Reasoning; r != nil {
 			var keep []string
@@ -237,6 +243,7 @@ func (c *openaiClient) ProbeModels(ctx context.Context) ([]string, error) {
 	c.listTools = tools
 	c.listReasoning = reasoning
 	c.listRoot = roots
+	c.listOwner = owners
 	c.listEfforts = efforts
 	if len(c.nativeOptions) > 0 {
 		c.nativeDone = false // LM Studio: the loaded models may have changed

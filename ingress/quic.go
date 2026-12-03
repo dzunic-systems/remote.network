@@ -237,7 +237,7 @@ func (c *Client) serveQUICStream(stream *quic.Stream) {
 	}
 	var env wire.Envelope
 	if json.Unmarshal(sc.Bytes(), &env) != nil ||
-		(env.Type != wire.TypeInferenceRequest && env.Type != wire.TypeEmbedRequest) {
+		(env.Type != wire.TypeInferenceRequest && env.Type != wire.TypeEmbedRequest && env.Type != wire.TypeRerankRequest) {
 		c.log.Warn("quic stream: not an inference request", "type", env.Type)
 		return
 	}
@@ -254,6 +254,10 @@ func (c *Client) serveQUICStream(stream *quic.Stream) {
 	sctx := stream.Context()
 	if env.Type == wire.TypeEmbedRequest {
 		c.serveQUICEmbed(sctx, stream, env, writeEnv)
+		return
+	}
+	if env.Type == wire.TypeRerankRequest {
+		c.serveQUICRerank(sctx, stream, env, writeEnv)
 		return
 	}
 
@@ -304,6 +308,37 @@ func (c *Client) serveQUICEmbed(sctx context.Context, stream *quic.Stream, env w
 		}
 	} else if werr := writeEnv(wire.TypeEmbedDone, env.ReqID, done); werr != nil {
 		c.log.Warn("quic stream: embed done write failed", "req_id", env.ReqID, "err", werr)
+	}
+	_ = stream.Close()
+}
+
+// serveQUICRerank is the direct-plane reranking leg: same handler,
+// terminal rerank_done or inference.error, then FIN.
+func (c *Client) serveQUICRerank(sctx context.Context, stream *quic.Stream, env wire.Envelope, writeEnv func(typ, reqID string, v any) error) {
+	var req wire.RerankRequestData
+	if json.Unmarshal(env.Data, &req) != nil {
+		c.log.Warn("quic stream: bad rerank request data", "req_id", env.ReqID)
+		return
+	}
+	rh, ok := c.cfg.Handler.(RerankHandler)
+	if !ok {
+		_ = writeEnv(wire.TypeInferenceError, env.ReqID, wire.ErrorData{Code: "no_handler", Message: "node agent cannot rerank"})
+		_ = stream.Close()
+		return
+	}
+	c.acquireInflight()
+	defer c.releaseInflight()
+	done, err := rh.HandleRerank(sctx, req)
+	if err != nil {
+		code := "backend_error"
+		if errors.Is(err, wire.ErrBusy) {
+			code = "busy"
+		}
+		if werr := writeEnv(wire.TypeInferenceError, env.ReqID, wire.ErrorData{Code: code, Message: err.Error()}); werr != nil {
+			c.log.Warn("quic stream: rerank error write failed", "req_id", env.ReqID, "err", werr)
+		}
+	} else if werr := writeEnv(wire.TypeRerankDone, env.ReqID, done); werr != nil {
+		c.log.Warn("quic stream: rerank done write failed", "req_id", env.ReqID, "err", werr)
 	}
 	_ = stream.Close()
 }

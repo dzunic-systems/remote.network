@@ -46,6 +46,12 @@ const (
 	TypeEmbedRequest = "inference.embed_request" // router→node: embed inputs
 	TypeEmbedDone    = "inference.embed_done"    // node→router: vectors + usage
 
+	// Reranking: one round trip, no streaming, like embeddings. A terminal
+	// rerank_done always answers a rerank_request (rerank.error is
+	// inference.error with the same req_id).
+	TypeRerankRequest = "inference.rerank_request" // router→node: rerank query + documents
+	TypeRerankDone    = "inference.rerank_done"    // node→router: scores + usage
+
 	// Hole punching (all over the WSS control channel — the router is a
 	// stable public endpoint, so this is the simple observe-and-dial shape,
 	// not a peer-to-peer DCUtR exchange).
@@ -523,6 +529,71 @@ type EmbedDoneData struct {
 	InputTokens int         `json:"input_tokens"`
 }
 
+// rerankWireMax is the rerank dispatch cap: 1..64 documents per
+// rerank_request. Reranker documents are passages (typically 1–8 KB), so 64
+// keeps one rerank_done far under the 33 MiB envelope limit and under what
+// every backend takes in one request. Larger consumer batches split into
+// slices of this size (each slice carries the full query; scores are
+// absolute per pair, so slices of the same model merge).
+const rerankWireMax = 64
+
+// RerankWireMax is the exported face of rerankWireMax: the router slices
+// consumer batches to it and the node agent validates against it.
+const RerankWireMax = rerankWireMax
+
+// RerankRequestData asks the node to score documents against a query.
+// Documents carries 1..rerankWireMax strings; Scores in the answer are
+// parallel by index.
+type RerankRequestData struct {
+	Model     string   `json:"model"`
+	Query     string   `json:"query"`
+	Documents []string `json:"documents"`
+}
+
+// RerankDoneData answers a rerank_request: one relevance score per
+// document, parallel by index. InputTokens is the backend-reported usage
+// (0 = unreported — the router then estimates from byte lengths).
+type RerankDoneData struct {
+	Scores      []float64 `json:"scores"`
+	InputTokens int       `json:"input_tokens"`
+}
+
+// Qwen3-Reranker's published prompt (its model card's format_instruction),
+// byte-for-byte dossier's (dossier/internal/leafsearch/rerank.go) — the two
+// sides must wrap identically or their scores drift apart. The NODE wraps
+// each pair with it before the backend sees the request (a vLLM launched
+// with is_original_qwen3_reranker scores the raw pair badly; llama-server
+// applies its GGUF's own template and must NOT be double-wrapped). The
+// ROUTER needs the same bytes for its honesty estimate: the node-reported
+// usage counts the template, so an estimate without it flags honest nodes
+// on short documents. Kept here — the one package both sides import — so
+// the wrap and the estimate cannot drift.
+const (
+	Qwen3RerankPrefix = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n"
+	Qwen3RerankInstr  = "Given a web search query, retrieve relevant passages that answer the query"
+	Qwen3RerankSuffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+)
+
+// Qwen3RerankWrapQuery renders the query half of a wrapped pair.
+func Qwen3RerankWrapQuery(query string) string {
+	return Qwen3RerankPrefix + "<Instruct>: " + Qwen3RerankInstr + "\n<Query>: " + query + "\n"
+}
+
+// Qwen3RerankWrapDoc renders one document half of a wrapped pair.
+func Qwen3RerankWrapDoc(doc string) string {
+	return "<Document>: " + doc + Qwen3RerankSuffix
+}
+
+// Qwen3RerankOverheadBytes is what the wrap adds to one pair's prompt:
+// the fixed boilerplate around the query and the document. The router's
+// per-pair estimate adds it whenever the card's raw id names qwen3-reranker
+// (vLLM wraps node-side, llama-server backend-side — the usage includes it
+// either way).
+func Qwen3RerankOverheadBytes() int {
+	return len(Qwen3RerankPrefix) + len("<Instruct>: ") + len(Qwen3RerankInstr) +
+		len("\n<Query>: ") + len("<Document>: ") + len(Qwen3RerankSuffix)
+}
+
 // PunchBeginData tells the node where to aim probe packets and ties the
 // attempt to a nonce (probe payloads carry the same nonce, so the router
 // can correlate UDP packets with the authenticated WSS session).
@@ -582,7 +653,7 @@ type ServedModel struct {
 	// Card facts, self-collected by the agent (all optional —
 	// omitted on older agents, which the router treats as chat-modality
 	// with unknown metadata). Modality "" = chat.
-	Modality     string  `json:"modality,omitempty"` // "" | chat | embedding
+	Modality     string  `json:"modality,omitempty"` // "" | chat | embedding | rerank
 	Family       string  `json:"family,omitempty"`
 	ParamsB      float64 `json:"params_b,omitempty"`
 	DefaultQuant string  `json:"default_quant,omitempty"`
@@ -660,6 +731,7 @@ type ServedModel struct {
 const (
 	ModalityChat      = "chat"
 	ModalityEmbedding = "embedding"
+	ModalityRerank    = "rerank"
 )
 
 // Advertisement is the typed core of the capability blob: what the machine

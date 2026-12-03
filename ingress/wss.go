@@ -52,6 +52,13 @@ type EmbedHandler interface {
 	HandleEmbed(ctx context.Context, req wire.EmbedRequestData) (wire.EmbedDoneData, error)
 }
 
+// RerankHandler is the optional reranking surface, shaped like EmbedHandler:
+// inference.rerank_request dispatches are answered only when the Handler
+// also implements it; otherwise they get no_handler.
+type RerankHandler interface {
+	HandleRerank(ctx context.Context, req wire.RerankRequestData) (wire.RerankDoneData, error)
+}
+
 // Config for the WSS control client.
 type Config struct {
 	RouterURL    string // ws(s)://host/node/v1/connect
@@ -401,6 +408,13 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, nodeID stri
 				continue
 			}
 			go c.serveEmbed(ctx, conn, nodeID, env.ReqID, req)
+		case wire.TypeRerankRequest:
+			var req wire.RerankRequestData
+			if err := json.Unmarshal(env.Data, &req); err != nil {
+				c.log.Warn("malformed inference.rerank_request", "req_id", env.ReqID, "err", err)
+				continue
+			}
+			go c.serveRerank(ctx, conn, nodeID, env.ReqID, req)
 		case wire.TypeInferenceCancel:
 			if cancel, ok := c.cancels.LoadAndDelete(env.ReqID); ok && env.ReqID != "" {
 				cancel.(context.CancelFunc)()
@@ -514,6 +528,37 @@ func (c *Client) serveEmbed(ctx context.Context, conn *websocket.Conn, nodeID, r
 	_ = c.sendReq(conn, nodeID, reqID, wire.TypeEmbedDone, done)
 }
 
+// serveRerank drives one relay-dispatched rerank batch: one round trip,
+// terminal rerank_done or inference.error. The reranker counts toward
+// in-flight (the same node-wide counter the other dispatch sites use) so
+// drain and the router's load view see it.
+func (c *Client) serveRerank(ctx context.Context, conn *websocket.Conn, nodeID, reqID string, req wire.RerankRequestData) {
+	ictx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.cancels.Store(reqID, cancel)
+	defer c.cancels.Delete(reqID)
+
+	rh, ok := c.cfg.Handler.(RerankHandler)
+	if !ok {
+		c.sendReqError(conn, nodeID, reqID, "no_handler", "node agent cannot rerank")
+		return
+	}
+
+	c.acquireInflight()
+	defer c.releaseInflight()
+	done, err := rh.HandleRerank(ictx, req)
+	if err != nil {
+		code := "backend_error"
+		if errors.Is(err, wire.ErrBusy) {
+			code = "busy"
+		}
+		c.log.Warn("rerank failed", "req_id", reqID, "model", req.Model, "code", code, "err", err)
+		c.sendReqError(conn, nodeID, reqID, code, err.Error())
+		return
+	}
+	_ = c.sendReq(conn, nodeID, reqID, wire.TypeRerankDone, done)
+}
+
 // SendCapabilityUpdate pushes a fresh advertisement over the live control
 // channel: the router re-reads the cards without a reconnect.
 // Best-effort — no live session or a failed write just returns false; the
@@ -620,9 +665,9 @@ func (c *Client) heartbeatData() wire.HeartbeatData {
 
 // acquireInflight counts one request against this client's connection and
 // the node-wide counter. Every dispatch site (WSS inference, WSS embed,
-// direct-QUIC embed; runHandler serves both inference planes) goes through
-// these two, so Drain can keep waiting on the connection's own count
-// while heartbeats report the node total.
+// WSS rerank, direct-QUIC embed, direct-QUIC rerank; runHandler serves
+// both inference planes) goes through these two, so Drain can keep waiting
+// on the connection's own count while heartbeats report the node total.
 func (c *Client) acquireInflight() {
 	c.inFlight.Add(1)
 	if c.cfg.NodeInFlight != nil {

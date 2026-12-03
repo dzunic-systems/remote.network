@@ -110,6 +110,49 @@ models:
     suggested_price_in_per_1m: 75000
     suggested_price_out_per_1m: 235000
 
+  # Rerankers (2026-12-03, the /v1/rerank surface): cross-encoder passage
+  # scorers, the OpenRouter-shaped ids dossier already uses. No gguf pins —
+  # served from vLLM (--runner pooling) or llama-server --reranking today;
+  # Ollama lists one but can only embed it, and the node's one-pair probe
+  # keeps that copy off the network. Input-only pricing (out 0), 50% of the
+  # OpenRouter market price, mirrored by the network_prices rows below for
+  # cards the catalog does not map. ctx is the trained maximum; vLLM
+  # deployments serving less report their window and /v1/models shows the
+  # live minimum.
+  - id: qwen/qwen3-reranker-0.6b
+    family: qwen3-reranker
+    display_name: Qwen3 Reranker 0.6B
+    params_b: 0.6
+    ctx: 32768
+    aliases: ["qwen3-reranker-0.6b", "Qwen/Qwen3-Reranker-0.6B",
+              "qwen3-reranker-0.6b-q8_0.gguf", "Qwen3-Reranker-0.6B-Q8_0.gguf",
+              "qwen3-reranker-0.6b-fp16.gguf"]
+    min_vram_mb: 1500
+    suggested_price_in_per_1m: 100000
+    suggested_price_out_per_1m: 0
+
+  - id: qwen/qwen3-reranker-4b
+    family: qwen3-reranker
+    display_name: Qwen3 Reranker 4B
+    params_b: 4
+    ctx: 32768
+    aliases: ["qwen3-reranker-4b", "Qwen/Qwen3-Reranker-4B"]
+    min_vram_mb: 5000
+    # capped by the 8B's market price; no live listing of its own (2026-12-03).
+    suggested_price_in_per_1m: 100000
+    suggested_price_out_per_1m: 0
+
+  - id: qwen/qwen3-reranker-8b
+    family: qwen3-reranker
+    display_name: Qwen3 Reranker 8B
+    params_b: 8
+    ctx: 32768
+    aliases: ["qwen3-reranker-8b", "Qwen/Qwen3-Reranker-8B"]
+    min_vram_mb: 8000
+    # openrouter qwen/qwen3-reranker-8b 0.20 → 100000 (50% of market).
+    suggested_price_in_per_1m: 100000
+    suggested_price_out_per_1m: 0
+
 # Default pricing curve: micro-USD per 1M tokens for publisher
 # cards whose operator did not set a price. First row with max_params_b >=
 # the card's params_b wins; params 0 → cheapest row. These are real
@@ -133,8 +176,8 @@ pricing:
 # OpenRouter → provider live API → author API → median → band, then a
 # sibling cap). Applied by the router at card intake to every card whose
 # price is a node default; a card the catalog maps gets its suggested
-# price instead; operator-set prices are never touched. Embedding models
-# are input-only (out 0). source/as_of are documentation.
+# price instead; operator-set prices are never touched. Embedding and
+# rerank models are input-only (out 0). source/as_of are documentation.
 network_prices:
   - {match: ["qwen3.5:9b"], in: 85000, out: 125000, source: "openrouter qwen/qwen3.5-9b 0.17/0.25", as_of: "2026-11-17"}
   - {match: ["qwen3.5:4b"], in: 50000, out: 100000, source: "band (4.66B)", as_of: "2026-11-17"}
@@ -162,3 +205,7 @@ network_prices:
   - {match: ["nomic-embed-text:latest"], in: 4000, out: 0, source: "Fireworks nomic-embed-text-v1.5 0.008", as_of: "2026-11-17"}
   - {match: ["nomic-embed-text-v2-moe:latest"], in: 4000, out: 0, source: "sibling of v1.5", as_of: "2026-11-17"}
   - {match: ["mxbai-embed-large:latest"], in: 5000, out: 0, source: "not listed → embedding band", as_of: "2026-11-17"}
+  # Rerankers (2026-12-03, the /v1/rerank surface; input-only like embeddings).
+  - {match: ["qwen3-reranker-0.6b", "qwen/qwen3-reranker-0.6b"], in: 100000, out: 0, source: "openrouter qwen/qwen3-reranker-0.6b 0.20", as_of: "2026-12-03"}
+  - {match: ["qwen3-reranker-8b", "qwen/qwen3-reranker-8b"], in: 100000, out: 0, source: "openrouter qwen/qwen3-reranker-8b 0.20", as_of: "2026-12-03"}
+  - {match: ["qwen3-reranker-4b", "qwen/qwen3-reranker-4b"], in: 100000, out: 0, source: "capped by 8b", as_of: "2026-12-03"}

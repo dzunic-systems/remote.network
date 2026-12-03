@@ -335,17 +335,35 @@ var embeddingHints = []string{
 	"embed", "bge-", "gte-", "e5-", "minilm", "nomic", "jina-", "mxbai", "arctic-embed",
 }
 
-// ModalityOf classifies a card: an explicit backend capability wins
-// (ollama's /api/show reports "embedding"), otherwise the raw-id heuristic.
-// Everything that is not demonstrably an embedder is chat — a chat request
-// against a mistagged model fails loudly, the reverse would bill garbage.
+// rerankHints are raw-id fragments that mark reranker models. Checked
+// BEFORE the embedding hints, because bge-reranker-v2-m3 matches "bge-" —
+// a reranker tagged as an embedder would be billed and dispatched wrong on
+// both surfaces. Ollama capabilities never claim rerank, so there is no
+// capability branch here.
+var rerankHints = []string{
+	"rerank",
+}
+
+// ModalityOf classifies a card: the raw-id rerank hints win outright —
+// before the capability branch, because a reranker-shaped name on a
+// backend that can only embed it (Ollama's qllama/bge-reranker-v2-m3)
+// must classify rerank and then fail the one-pair probe, not slide
+// through as an embedding card. An explicit embedding capability comes
+// next (ollama's /api/show), then the embedding raw-id heuristic.
+// Everything else is chat — a chat request against a mistagged model fails
+// loudly, the reverse would bill garbage.
 func ModalityOf(raw string, meta Meta) string {
+	lower := strings.ToLower(raw)
+	for _, h := range rerankHints {
+		if strings.Contains(lower, h) {
+			return "rerank"
+		}
+	}
 	for _, c := range meta.Capabilities {
 		if strings.EqualFold(c, "embedding") {
 			return "embedding"
 		}
 	}
-	lower := strings.ToLower(raw)
 	for _, h := range embeddingHints {
 		if strings.Contains(lower, h) {
 			return "embedding"

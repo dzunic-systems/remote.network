@@ -189,6 +189,29 @@ QUIC). Node side: only cards with `modality=embedding` and a backend that
 implements the embedder answer (anthropic backends never publish embedding
 cards). The batch cap keeps one answer well under the 1 MiB control ceiling.
 
+## Reranking
+
+`inference.rerank_request` {model, query, documents[1..64]} → one terminal
+`inference.rerank_done` {scores[]float64 parallel by index, input_tokens}
+| `inference.error`. Both planes carry it (relay and direct QUIC), like
+embeddings. Node side: only cards with `modality=rerank` whose backend
+implements the reranker answer — a reranker is advertised only after a
+one-pair probe of the backend's `/v1/rerank` answered 200, which keeps
+backends that list a reranker but cannot score one (Ollama) off the
+network. The 64-document cap keeps one answer far under the 33 MiB
+envelope limit; the router slices bigger consumer batches, each slice
+carrying the full query, and merges the per-slice scores by index. Scores
+are absolute relevance pairs, so slices may land on different nodes of the
+same model. The node applies a model-specific prompt template itself when
+the backend needs one (Qwen3-Reranker on vLLM — the wrap constants live in
+wire, shared with the router's honesty estimate); consumers always send
+the plain query/document pair. `input_tokens` is the backend-reported
+usage, 0 = unreported — and on a template-wrapping model it INCLUDES the
+template (~350 bytes ≈ 85–90 tokens a pair on Qwen3-Reranker, sent by the
+node before the backend sees the pair); the router's per-pair estimate
+carries the same overhead, and the router bills that reported count. A
+consumer's own request stays plain and is never shown the wrapped text.
+
 ## Backend registry (node side)
 
 `~/.remote/backends.json` — the dossier provider pattern, plural. One agent

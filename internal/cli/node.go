@@ -137,6 +137,7 @@ func newStartCommand() *cobra.Command {
 		clientPort     int
 		priceIn        int
 		priceOut       int
+		rerankTemplate string
 		serveHours     []string
 		serveTZ        string
 	)
@@ -210,6 +211,7 @@ func newStartCommand() *cobra.Command {
 				MaxConcurrent:       maxConc,
 				PriceInPer1M:        priceIn,
 				PriceOutPer1M:       priceOut,
+				RerankTemplate:      rerankTemplate,
 				CardsManifest:       bf.cardsPath,
 				Log:                 log,
 			})
@@ -479,6 +481,8 @@ func newStartCommand() *cobra.Command {
 		"override input price for this node's cards (micro-USD per 1M tokens; 0 = catalog/curve default)")
 	cmd.Flags().IntVar(&priceOut, "price-out-per-1m", 0,
 		"override output price for this node's cards (micro-USD per 1M tokens; 0 = catalog/curve default)")
+	cmd.Flags().StringVar(&rerankTemplate, "rerank-template", "auto",
+		"rerank prompt template rule: auto (wrap the Qwen3-Reranker pair only on vLLM backends — llama-server applies its GGUF's template itself), qwen3 (wrap every rerank model), none (wrap nothing)")
 	bf.register(cmd)
 	return cmd
 }
@@ -544,6 +548,10 @@ func newBenchCommand() *cobra.Command {
 					"("+card.Modality+", "+fmt.Sprintf("%.1fB", card.ParamsB)+")")
 				if card.Modality == "embedding" {
 					fmt.Println("  (embedding model — no chat bench)")
+					continue
+				}
+				if card.Modality == "rerank" {
+					fmt.Println("  (rerank model — no chat bench)")
 					continue
 				}
 				res, err := bench.Run(ctx, client, card.RawID)

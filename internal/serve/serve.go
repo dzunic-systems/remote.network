@@ -73,6 +73,12 @@ type Options struct {
 	// better than every auto path.
 	ServingCtxOverrides map[string]int
 
+	// RerankTemplate selects the rerank prompt-template rule (--rerank-template):
+	// "auto" or "" (the default) wraps the pair in Qwen3-Reranker's prompt
+	// when the raw id names qwen3-reranker AND the backend's listing says
+	// owned_by vllm; "qwen3" wraps every rerank card; "none" wraps none.
+	RerankTemplate string
+
 	// ToolCapable forces the tools capability on models (--tool-capable
 	// raw-or-card-id, repeatable) — for backends that cannot self-report it
 	// (vLLM, llama-server) but were launched tool-capable.
@@ -371,6 +377,13 @@ func (rt *Runtime) prepareBackend(ctx context.Context, spec BackendSpec) (*Backe
 			log.Warn("embedding model skipped: backend cannot embed", "backend", spec.ID, "raw", raw)
 			continue
 		}
+		if card.Modality == wire.ModalityRerank {
+			if err := rt.rerankProbe(ctx, client, raw); err != nil {
+				log.Warn("rerank model skipped: backend did not answer /v1/rerank",
+					"backend", spec.ID, "raw", raw, "err", err)
+				continue
+			}
+		}
 		entry.Models = append(entry.Models, card)
 		log.Info("card built",
 			"model_id", card.ModelID, "raw", raw, "modality", card.Modality,
@@ -475,8 +488,8 @@ func (rt *Runtime) materializeCard(ctx context.Context, spec BackendSpec,
 			log.Info("bench done", "model", card.ModelID, "ttft_ms", res.TTFTp50ms,
 				"tok_s", fmt.Sprintf("%.1f", res.TokPerSec))
 		}
-	} else if modality == wire.ModalityEmbedding {
-		card.State = "ready" // no chat bench for embedders
+	} else if modality == wire.ModalityEmbedding || modality == wire.ModalityRerank {
+		card.State = "ready" // no chat bench for embedders or rerankers
 	}
 	rt.applyServingCtx(&card, client, raw)
 
@@ -791,6 +804,13 @@ func (rt *Runtime) refreshLocked(ctx context.Context) bool {
 			}
 			card := rt.materializeCard(ctx, BackendSpec{ID: e.ID, Kind: e.Kind, URL: e.URL, Models: e.restrict},
 				e.Client, e.Kind, raw)
+			if card.Modality == wire.ModalityRerank {
+				if err := rt.rerankProbe(ctx, e.Client, raw); err != nil {
+					rt.log.Warn("rerank model skipped: backend did not answer /v1/rerank",
+						"backend", e.ID, "raw", raw, "err", err)
+					continue
+				}
+			}
 			e.Models = append(e.Models, card)
 			changed = true
 			rt.log.Info("refresh: new model claimed", "backend", e.ID, "raw", raw, "model_id", card.ModelID)
@@ -1217,6 +1237,9 @@ func (rt *Runtime) HandleInference(ctx context.Context, req wire.InferenceReques
 	if card.Modality == wire.ModalityEmbedding {
 		return wire.InferenceDoneData{}, fmt.Errorf("model %q is an embedding model (use /v1/embeddings)", req.Model)
 	}
+	if card.Modality == wire.ModalityRerank {
+		return wire.InferenceDoneData{}, fmt.Errorf("model %q is a rerank model (use /v1/rerank)", req.Model)
+	}
 
 	select {
 	case rt.semFor(entry) <- struct{}{}:
@@ -1342,6 +1365,121 @@ func (rt *Runtime) HandleEmbed(ctx context.Context, req wire.EmbedRequestData) (
 		return wire.EmbedDoneData{}, err
 	}
 	return wire.EmbedDoneData{Embeddings: vecs, InputTokens: usage.InputTokens}, nil
+}
+
+// rerankProbeTimeout bounds the one-pair /v1/rerank probe: a card is
+// advertised only while the backend actually answers one.
+const rerankProbeTimeout = 10 * time.Second
+
+// rerankProbe sends the one-pair probe ({"query":"ping","documents":
+// ["pong"]}) and requires a one-result answer. It keeps backends that list
+// a reranker but cannot score one off the network — Ollama's
+// qllama/bge-reranker-v2-m3 can only embed it, and embedding the pair is
+// not scoring it.
+func (rt *Runtime) rerankProbe(ctx context.Context, client backend.Client, raw string) error {
+	r, ok := client.(backend.Reranker)
+	if !ok {
+		return fmt.Errorf("backend %s cannot rerank", raw)
+	}
+	pctx, cancel := context.WithTimeout(ctx, rerankProbeTimeout)
+	defer cancel()
+	scores, _, err := r.Rerank(pctx, raw, "ping", []string{"pong"})
+	if err != nil {
+		return err
+	}
+	if len(scores) != 1 {
+		return fmt.Errorf("probe answered %d results, want 1", len(scores))
+	}
+	return nil
+}
+
+// The wrap itself lives in wire (Qwen3RerankPrefix/Instr/Suffix and the
+// Qwen3RerankWrap* helpers) — the one package the router also imports, so
+// the node's wrap and the router's honesty estimate cannot drift. See the
+// comment there; llama-server (owned_by "llamacpp") applies its GGUF's
+// template itself and is excluded below.
+
+// rerankWrapQwen3 reports whether this card's pair must be wrapped in
+// Qwen3-Reranker's prompt before the backend sees it (D5). auto (the
+// empty template, the default): only when the raw id names
+// qwen3-reranker AND the backend's own listing said owned_by vllm —
+// llama-server reports "llamacpp" and applies the GGUF's template itself,
+// so wrapping there would score the template text twice. "qwen3" wraps
+// every rerank card, "none" wraps none.
+func (rt *Runtime) rerankWrapQwen3(entry *BackendEntry, card *ServedModel) bool {
+	switch rt.opts.RerankTemplate {
+	case "none":
+		return false
+	case "qwen3":
+		return true
+	default: // "" and "auto"
+	}
+	if !strings.Contains(strings.ToLower(card.RawID), "qwen3-reranker") {
+		return false
+	}
+	owner := ""
+	if lo, ok := rt.clientFor(entry).(backend.ListingOwner); ok {
+		owner = lo.ListedOwner(card.RawID)
+	}
+	return owner == "vllm"
+}
+
+// maxRerankBatch mirrors the wire cap: 64 documents per rerank_request.
+const maxRerankBatch = wire.RerankWireMax
+
+// HandleRerank answers one rerank dispatch: resolve the card to a
+// rerank-modality entry, apply the model's prompt template when the rule
+// says so, and call the backend's Reranker. The consumer's pair arrives
+// plain and leaves plain in the ledger sense — the template exists only
+// between the node and its backend.
+func (rt *Runtime) HandleRerank(ctx context.Context, req wire.RerankRequestData) (wire.RerankDoneData, error) {
+	entry, card, ok := rt.entryFor(req.Model)
+	if !ok {
+		return wire.RerankDoneData{}, fmt.Errorf("model %q not served by this node", req.Model)
+	}
+	if card.Modality != wire.ModalityRerank {
+		return wire.RerankDoneData{}, fmt.Errorf("model %q is not a rerank model", req.Model)
+	}
+	if len(req.Documents) == 0 || len(req.Documents) > maxRerankBatch {
+		return wire.RerankDoneData{}, fmt.Errorf("rerank documents: want 1..%d items, got %d", maxRerankBatch, len(req.Documents))
+	}
+	if req.Query == "" {
+		return wire.RerankDoneData{}, fmt.Errorf("rerank query must be non-empty")
+	}
+	reranker, ok := rt.clientFor(entry).(backend.Reranker)
+	if !ok {
+		return wire.RerankDoneData{}, fmt.Errorf("backend %q cannot rerank", card.BackendID)
+	}
+
+	select {
+	case rt.semFor(entry) <- struct{}{}:
+		defer func() { <-rt.semFor(entry) }()
+	default:
+		if entry != nil && entry.busy != nil {
+			entry.busy.note(time.Now()) // N4: report the refusal per backend
+		}
+		return wire.RerankDoneData{}, wire.ErrBusy
+	}
+
+	query, docs := req.Query, req.Documents
+	if rt.rerankWrapQwen3(entry, card) {
+		query = wire.Qwen3RerankWrapQuery(query)
+		docs = make([]string, len(req.Documents))
+		for i, d := range req.Documents {
+			docs[i] = wire.Qwen3RerankWrapDoc(d)
+		}
+	}
+	scores, usage, err := reranker.Rerank(ctx, card.RawID, query, docs)
+	if err != nil {
+		return wire.RerankDoneData{}, err
+	}
+	if err := backend.ValidScores(card.RawID, scores); err != nil {
+		return wire.RerankDoneData{}, err
+	}
+	if len(scores) != len(req.Documents) {
+		return wire.RerankDoneData{}, fmt.Errorf("rerank %s: %d scores for %d documents", card.RawID, len(scores), len(req.Documents))
+	}
+	return wire.RerankDoneData{Scores: scores, InputTokens: usage.InputTokens}, nil
 }
 
 // ServingModelIDs lists card ids for heartbeats.

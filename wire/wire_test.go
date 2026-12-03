@@ -131,6 +131,74 @@ func TestEmbedEnvelopeRoundTrip(t *testing.T) {
 	}
 }
 
+// TestRerankEnvelopeRoundTrip pins the reranking envelope pair: terminal,
+// non-streaming, one score per document, parallel by index.
+func TestRerankEnvelopeRoundTrip(t *testing.T) {
+	req, err := NewReq(TypeRerankRequest, "node1", "req1", RerankRequestData{
+		Model: "nd-abc/qwen3-reranker-0.6b", Query: "archival storage",
+		Documents: []string{"passage one", "passage two"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Type != TypeRerankRequest {
+		t.Fatalf("type = %s", req.Type)
+	}
+	var rr RerankRequestData
+	if err := json.Unmarshal(req.Data, &rr); err != nil {
+		t.Fatal(err)
+	}
+	if rr.Model != "nd-abc/qwen3-reranker-0.6b" || rr.Query != "archival storage" || len(rr.Documents) != 2 {
+		t.Fatalf("rerank request = %+v", rr)
+	}
+
+	done, err := NewReq(TypeRerankDone, "node1", "req1", RerankDoneData{
+		Scores:      []float64{0.97, 0.01},
+		InputTokens: 42,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Type != TypeRerankDone {
+		t.Fatalf("type = %s", done.Type)
+	}
+	var rd RerankDoneData
+	if err := json.Unmarshal(done.Data, &rd); err != nil {
+		t.Fatal(err)
+	}
+	if len(rd.Scores) != 2 || rd.Scores[0] != 0.97 || rd.InputTokens != 42 {
+		t.Fatalf("rerank done = %+v", rd)
+	}
+}
+
+// TestQwen3RerankTemplate pins the wrap byte-for-byte (dossier's
+// leafsearch wraps exactly this) and the overhead figure the router's
+// honesty estimate rides — a later edit to either fails here before an
+// honest node gets flagged.
+func TestQwen3RerankTemplate(t *testing.T) {
+	const (
+		prefix = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n"
+		instr  = "Given a web search query, retrieve relevant passages that answer the query"
+		suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+	)
+	if Qwen3RerankPrefix != prefix || Qwen3RerankInstr != instr || Qwen3RerankSuffix != suffix {
+		t.Fatal("Qwen3-Reranker template drifted from the published prompt")
+	}
+	if got := Qwen3RerankWrapQuery("find rules"); got != prefix+"<Instruct>: "+instr+"\n<Query>: find rules\n" {
+		t.Fatalf("wrap query = %q", got)
+	}
+	if got := Qwen3RerankWrapDoc("passage"); got != "<Document>: passage"+suffix {
+		t.Fatalf("wrap doc = %q", got)
+	}
+	if got, want := Qwen3RerankOverheadBytes(),
+		len(prefix)+len("<Instruct>: ")+len(instr)+len("\n<Query>: ")+len("<Document>: ")+len(suffix); got != want {
+		t.Fatalf("overhead = %d, want %d", got, want)
+	}
+	if Qwen3RerankOverheadBytes() != 350 {
+		t.Fatalf("overhead = %d bytes, want 350 (the estimate's constant)", Qwen3RerankOverheadBytes())
+	}
+}
+
 func TestParseAdvertisementRejectsNonAdvertisement(t *testing.T) {
 	if _, ok := ParseAdvertisement([]byte(`{"cpu":"m2","ram_mb":32768}`)); ok {
 		t.Fatal("plain hardware blob accepted as advertisement")

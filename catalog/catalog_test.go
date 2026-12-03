@@ -38,6 +38,17 @@ func TestDefaultParsesCurve(t *testing.T) {
 	if in, out, ok := cat.NetworkPrice("qwen3:0.6b"); !ok || in != 10000 || out != 10000 {
 		t.Fatalf("NetworkPrice(qwen3:0.6b) = %d/%d %v", in, out, ok)
 	}
+	// The rerank rows (2026-12-03): both the bare tag and the vLLM org/name
+	// spelling hit, and every rerank price is input-only.
+	for _, tag := range []string{"qwen3-reranker-0.6b", "Qwen/Qwen3-Reranker-0.6B", "qwen3-reranker-8b", "Qwen/Qwen3-Reranker-8B", "qwen3-reranker-4b"} {
+		in, out, ok := cat.NetworkPrice(tag)
+		if !ok || in != 100000 || out != 0 {
+			t.Fatalf("NetworkPrice(%s) = %d/%d %v, want 100000/0", tag, in, out, ok)
+		}
+	}
+	if _, _, ok := cat.NetworkPrice("bge-reranker-v2-m3"); ok {
+		t.Fatal("bge-reranker-v2-m3 has a network price; it falls to the size band")
+	}
 }
 
 func TestNetworkPriceLookup(t *testing.T) {
@@ -125,6 +136,49 @@ func TestNoCurveIsUnpriced(t *testing.T) {
 // house alias resolves to the ablit entry (never stock), and near-miss
 // spellings that name DIFFERENT weights resolve to nothing — the
 // normalizer must not fuse them.
+// TestRerankerCatalogEntries pins F1 (review 2026-12-03): the rerankers
+// are catalog models, so the OpenRouter-shaped id dossier uses resolves
+// and routes across every node serving it — not just the price rows. The
+// aliases cover the spellings real backends list: vLLM's bare tag and
+// org/name form, llama-server's GGUF file name.
+func TestRerankerCatalogEntries(t *testing.T) {
+	cat, err := Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		query string
+		id    string
+	}{
+		{"qwen/qwen3-reranker-8b", "qwen/qwen3-reranker-8b"},
+		{"Qwen/Qwen3-Reranker-8B", "qwen/qwen3-reranker-8b"},
+		{"qwen3-reranker-8b", "qwen/qwen3-reranker-8b"},
+		{"qwen/qwen3-reranker-0.6b", "qwen/qwen3-reranker-0.6b"},
+		{"Qwen/Qwen3-Reranker-0.6B", "qwen/qwen3-reranker-0.6b"},
+		{"qwen3-reranker-0.6b", "qwen/qwen3-reranker-0.6b"},
+		{"qwen3-reranker-0.6b-q8_0.gguf", "qwen/qwen3-reranker-0.6b"},
+		{"Qwen3-Reranker-0.6B-Q8_0.gguf", "qwen/qwen3-reranker-0.6b"},
+		{"Qwen/Qwen3-Reranker-4B", "qwen/qwen3-reranker-4b"},
+	} {
+		m := cat.Resolve(c.query)
+		if m == nil || m.ID != c.id {
+			t.Errorf("Resolve(%q) = %+v, want %s", c.query, m, c.id)
+			continue
+		}
+		if m.SuggestedPriceInPer1M != 100000 || m.SuggestedPriceOutPer1M != 0 {
+			t.Errorf("%s suggested = %d/%d, want 100000/0 (input-only, 50%% of market)",
+				m.ID, m.SuggestedPriceInPer1M, m.SuggestedPriceOutPer1M)
+		}
+		if m.Ctx != 32768 {
+			t.Errorf("%s ctx = %d, want 32768", m.ID, m.Ctx)
+		}
+	}
+	// The rerankers must not fuse with the chat/embedding qwen3 entries.
+	if m := cat.Resolve("qwen3-reranker"); m != nil {
+		t.Errorf("Resolve(qwen3-reranker) = %+v, want nil", m)
+	}
+}
+
 func TestResolveQwen38(t *testing.T) {
 	cat, err := Default()
 	if err != nil {

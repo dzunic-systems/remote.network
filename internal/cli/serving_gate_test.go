@@ -87,7 +87,7 @@ func TestGateWithoutScheduleIsAlwaysOpen(t *testing.T) {
 	}
 }
 
-type countingHandler struct{ inference, embed int }
+type countingHandler struct{ inference, embed, rerank int }
 
 func (h *countingHandler) HandleInference(context.Context, wire.InferenceRequestData, func(wire.InferenceChunkData) error) (wire.InferenceDoneData, error) {
 	h.inference++
@@ -97,6 +97,11 @@ func (h *countingHandler) HandleInference(context.Context, wire.InferenceRequest
 func (h *countingHandler) HandleEmbed(context.Context, wire.EmbedRequestData) (wire.EmbedDoneData, error) {
 	h.embed++
 	return wire.EmbedDoneData{}, nil
+}
+
+func (h *countingHandler) HandleRerank(context.Context, wire.RerankRequestData) (wire.RerankDoneData, error) {
+	h.rerank++
+	return wire.RerankDoneData{}, nil
 }
 
 func TestScheduledHandlerRefusesOutsideHours(t *testing.T) {
@@ -111,7 +116,10 @@ func TestScheduledHandlerRefusesOutsideHours(t *testing.T) {
 	if _, err := h.HandleEmbed(ctx, wire.EmbedRequestData{}); !errors.Is(err, wire.ErrBusy) {
 		t.Errorf("closed embed: %v", err)
 	}
-	if inner.inference != 0 || inner.embed != 0 {
+	if _, err := h.HandleRerank(ctx, wire.RerankRequestData{}); !errors.Is(err, wire.ErrBusy) {
+		t.Errorf("closed rerank: %v", err)
+	}
+	if inner.inference != 0 || inner.embed != 0 || inner.rerank != 0 {
 		t.Fatalf("closed handler reached the backend: %+v", inner)
 	}
 
@@ -122,7 +130,10 @@ func TestScheduledHandlerRefusesOutsideHours(t *testing.T) {
 	if _, err := h.HandleEmbed(ctx, wire.EmbedRequestData{}); err != nil {
 		t.Errorf("open embed: %v", err)
 	}
-	if inner.inference != 1 || inner.embed != 1 {
+	if _, err := h.HandleRerank(ctx, wire.RerankRequestData{}); err != nil {
+		t.Errorf("open rerank: %v", err)
+	}
+	if inner.inference != 1 || inner.embed != 1 || inner.rerank != 1 {
 		t.Fatalf("open handler: %+v", inner)
 	}
 }

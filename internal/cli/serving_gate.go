@@ -92,10 +92,12 @@ func (g *servingGate) run(ctx context.Context, every time.Duration) {
 	}
 }
 
-// servingHandler is what serves dispatches: the inference and embedding surfaces.
+// servingHandler is what serves dispatches: the inference, embedding and
+// reranking surfaces.
 type servingHandler interface {
 	HandleInference(ctx context.Context, req wire.InferenceRequestData, emit func(wire.InferenceChunkData) error) (wire.InferenceDoneData, error)
 	HandleEmbed(ctx context.Context, req wire.EmbedRequestData) (wire.EmbedDoneData, error)
+	HandleRerank(ctx context.Context, req wire.RerankRequestData) (wire.RerankDoneData, error)
 }
 
 // scheduledHandler refuses work outside serving hours. The router can still
@@ -119,4 +121,11 @@ func (h scheduledHandler) HandleEmbed(ctx context.Context, req wire.EmbedRequest
 		return wire.EmbedDoneData{}, wire.ErrBusy
 	}
 	return h.servingHandler.HandleEmbed(ctx, req)
+}
+
+func (h scheduledHandler) HandleRerank(ctx context.Context, req wire.RerankRequestData) (wire.RerankDoneData, error) {
+	if !h.gate.isOpen() {
+		return wire.RerankDoneData{}, wire.ErrBusy
+	}
+	return h.servingHandler.HandleRerank(ctx, req)
 }

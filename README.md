@@ -105,6 +105,28 @@ remote backend add --id vllm --url http://localhost:8000/v1       # several back
 context windows, tool/vision/thinking capabilities, multiple backends and
 the zero-setup `--managed` mode.
 
+### Running a reranker beside your chat models
+
+A cross-encoder reranker (Qwen3-Reranker) is a second service on another
+port — it scores query/passage pairs, it does not chat. Launch it beside
+your chat backend and give the agent both addresses:
+
+- **vLLM** (one model per process): `vllm serve Qwen/Qwen3-Reranker-0.6B
+  --runner pooling --served-model-name qwen3-reranker-0.6b` with the
+  original-reranker override (`--override-config
+  is_original_qwen3_reranker=true` on builds that need it). The agent
+  detects vLLM's `/v1/rerank` and applies Qwen3's prompt template itself;
+  consumers always send the plain query/document pair.
+- **llama.cpp**: `llama-server -m qwen3-reranker-0.6b-q8_0.gguf
+  --reranking` — it applies the GGUF's template itself (the agent wraps
+  nothing there) and answers the same `/v1/rerank` shape.
+- **Ollama** cannot serve one: it lists `qllama/bge-reranker-v2-m3` but
+  can only embed with it, so the agent's one-pair probe keeps it off the
+  network — advertised rerank cards always really rerank.
+
+A reranker is its own card (`modality: rerank`) with its own per-backend
+request slots, so rerank traffic never takes the chat model's slots.
+
 ## Running it by hand
 
 The service scripts run this command; run it in a terminal to try a node
